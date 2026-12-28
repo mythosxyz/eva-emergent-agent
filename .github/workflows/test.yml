@@ -1,0 +1,44 @@
+name: Test
+
+on: [push, pull_request]
+
+# GitHub-hosted lane only: this workflow pulls github.com-hosted actions
+# (checkout/setup-uv), which self-hosted forge runners must not depend on —
+# the self-contained lane is .github/workflows/ci.yml. The switch is the
+# forge host, not the repo name (the internal mirror and the public repo
+# may share one).
+jobs:
+  lint:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install uv
+      uses: astral-sh/setup-uv@v8.2.0
+      with:
+        python-version: "3.13"
+    - name: Install dependencies
+      run: uv sync --group dev
+    - name: Ruff format
+      run: uv run ruff format --check .
+    - name: Ruff check
+      run: uv run ruff check .
+    - name: Pyright
+      run: uv run python -m pyright .
+
+  test:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install uv
+      uses: astral-sh/setup-uv@v8.2.0
+      with:
+        python-version: ${{ matrix.python-version }}
+    - name: Install dependencies
+      run: uv sync --group dev
+    - name: Run tests
+      run: uv run python -m pytest -s

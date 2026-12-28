@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# macOS
+.DS_Store
+
+# Exported kon sessions
+kon-session-*
+
+# eva cron tick state and lock (live next to CRON.md)
+.cron.state.json
+.cron-tick.lock
+
+# Local editor settings
+.vscode/
+
+# Generated context output
+.context/
+.github/copilot-instructions.md

@@ -1,0 +1,56 @@
+# CI — the self-contained lane (runs on any forge's own runner).
+#
+# No external actions: the runner auto-checkouts the workspace, and uv
+# comes straight from the astral installer — the whole pipeline survives
+# even when github.com-hosted actions are unreachable. On GitHub the
+# hosted lanes (.github/workflows/test.yml, publish.yml) take over; this
+# lane keeps internal mirrors green and runs a no-op twin there so pushes
+# never show zero-job failures.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  lint-test:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout (explicit clone — act_runner 0.2.x has no implicit checkout)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git clone --depth 1 "${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git" "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE" && git log --oneline -1
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Sync dependencies
+        run: $HOME/.local/bin/uv sync --group dev
+
+      - name: Ruff format
+        run: $HOME/.local/bin/uv run ruff format --check .
+
+      - name: Ruff check
+        run: $HOME/.local/bin/uv run ruff check .
+
+      - name: Pytest
+        run: $HOME/.local/bin/uv run python -m pytest -q
+
+      - name: Wheel build (release tag sanity)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: $HOME/.local/bin/uv build --wheel
+
+  # Zero-job runs surface as failures on GitHub; run a no-op twin there.
+  ci-hosted-noop:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hosted lanes handle CI (test.yml / publish.yml)
+        run: echo "self-contained lane is a no-op on GitHub"

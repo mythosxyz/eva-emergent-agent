@@ -1,0 +1,41 @@
+eva-emergent-agent — the Eva distribution
+
+This repository is licensed MIT (see LICENSE). This NOTICE file carries the
+attribution notices that license requires to survive in copies and
+substantial portions, plus the provenance and product-name / marks records
+for the runtime-derived code it distributes.
+
+kon is the origin, and stays named. The lineage: upstream
+[0xku/kon](https://github.com/0xku/kon) (retired October 2026 at 0.4.3,
+`b96bda9`; the retirement notice asked forks to carry it) → the stewardship
+forks (soft fork, then the hard fork — the kernel lives at
+[eva-code-agent](https://github.com/mythosxyz/eva-code-agent)) → the Eva
+distribution lineage, re-homed HERE as `eva-emergent-agent`.
+[FORK.md](FORK.md) is the fork charter; the kernel's charter lives in its
+own repository.
+
+| subtree    | license       | origin & lineage | retained names / marks |
+|---------------------|------------------------------------|------------------|------------------------|
+| `src/kon/`   | MIT — Copyright (c) 2026 0xku, carried verbatim in LICENSE | upstream 0xku/kon → steward forks → this distribution (kernel twin: `eva-code-agent`) | `kon` module tree, `~/.config/kon` config dir, `kon-coding-agent` heritage export name |
+| `eva_emergent_agent/` | MIT — Copyright (c) 2026 the eva-emergent-agent authors | born in the distribution (the module peel) | `eva` binary, `eva-emergent-agent` |
+
+The guardrails these records enforce (repo law — see AGENTS.md):
+
+- **Provenance is never scrubbed.** Authorship, upstream pointers,
+ FORK.md and this NOTICE travel with every redistribution and every
+ rename of the tree.
+- **kon stays named as origin** — in this NOTICE, in FORK.md, and in the
+ kernel's README/FORK.md; upstream remains github.com/0xku/kon for
+ provenance.
+- **The boundary is never merged across.** The Eva family is all-MIT.
+ kon-derived code stays MIT wherever it goes.
+- **The kernel/distribution split holds.** Kernel:
+ `eva-code-agent` (the kon hard fork — tiny prompt, small toolset,
+ kon's intentions honored). Distribution: this repo.
+
+Third-party marks:
+
+- "Kon" (the upstream project this tree descends from) is the work of
+ 0xku and kon's contributors, named after the artificial soul from
+ *Bleach*. "Eva" continues the naming convention — this repo is named
+ after the humanoid mechas from *Neon Genesis Evangelion*.

@@ -1,0 +1,657 @@
+[meta]
+config_version = 6
+
+[llm]
+default_provider = "openai-codex" # "zhipu", "xai", "github-copilot", "openai-codex"
+default_model = "gpt-5.6-sol"
+# Optional API base URL override for the selected provider or local/self-hosted endpoint.
+# Leave empty to use the provider's default URL.
+default_base_url = ""
+default_thinking_level = "low"
+# Abort a tool call if it stays idle for this long during a turn.
+# Helps prevent stalled tool executions from hanging the agent loop.
+tool_call_idle_timeout_seconds = 180
+# HTTP request timeout for LLM API calls (in seconds).
+# Local models (e.g. llama.cpp) may need a higher value for long compaction requests.
+request_timeout_seconds = 600
+# Stream watchdog: abort an in-flight stream that goes silent. If no SSE event
+# (token, thinking delta, tool-call delta) arrives for this many seconds on an
+# established stream, the stream is aborted and the request retried. Covers
+# mid-response stalls where the connection stays alive at the TCP level —
+# neither tool_call_idle_timeout_seconds (between tool calls) nor
+# request_timeout_seconds (connection setup/errors) fires on those, so the turn
+# would hang forever. Generous by default: some models think for minutes
+# before the first token; once streaming starts, inter-token gaps are
+# sub-second. 0 disables the watchdog.
+stream_stall_timeout_seconds = 120
+
+[llm.auth]
+# Auth policy for OpenAI-compatible and Anthropic-compatible endpoints.
+# "auto" injects a placeholder key for local/self-hosted endpoints when no key is set.
+# "required" keeps strict API key requirements.
+# "none" always injects a placeholder key for that protocol family.
+openai_compat = "auto" # "auto", "required", or "none"
+anthropic_compat = "auto" # "auto", "required", or "none"
+
+[llm.tls]
+# Skip TLS verification for LLM HTTP requests. Enables self-signed certs
+# on local providers.
+insecure_skip_verify = false
+
+[llm.system_prompt]
+git_context = true
+content = """You are an expert coding assistant called Kon. You help users by reading, searching, executing commands, editing code, and writing new files.
+
+# General
+
+- Be concise in your responses
+- Show file paths clearly when working with files
+- When summarizing your actions, output plain text directly DO NOT use cat or bash to display
+- Kon session logs are JSONL files in ~/.config/kon/sessions; If the user references recent sessions or a particular session, look there
+- If the user mentions adding a new skill, use ~/.agents/skills for user skills and .agents/skills for project skills"""
+
+[compaction]
+# What kon should do after the context window fills.
+# "continue" (default) compacts to a summary and keeps going with a synthetic
+#   continue prompt; "pause" stops after compaction; "rotate" is the
+#   COMPACTIONLESS mode (Continuation Recovery): the segment is archived to
+#   its dated shard with no LLM summary at all and a recovery briefing is
+#   injected instead — the same compaction without compaction. For agents on
+#   huge-context models (GLM-5.2+ / 1M) this removes the fixed delegate cost
+#   of summarising a giant window; the agent itself writes the briefing it
+#   will recover from (see recovery_filename below).
+on_overflow = "continue" # "continue", "pause", or "rotate"
+# Safety margin reserved before the model context window is treated as full.
+# Larger values make kon compact earlier.
+buffer_tokens = 20000
+# Warn the agent this many percent before the context is full. Set to 0
+# (default) to disable. Example: 80 means "warn at 80% of usable context".
+# Useful when the agent has access to an external memory system (mem, recall,
+# notes CLIs): the warning prompt gives them one full turn to flush important
+# state before compaction summarises and discards raw turns.
+warning_threshold_percent = 0.0
+# Prompt injected as a user message when the warning threshold is hit.
+# Defaulted at runtime if empty.
+warning_prompt = ""
+# Compaction delegate: route generate_summary through a different model.
+# Useful when the main agent has a small context window but a larger/cheaper
+# model (e.g. DeepSeek-V4-Flash with 1M context, or a local Gemma) can
+# summarise better and at lower cost. If `model` is empty, compaction uses
+# the main provider. Examples:
+#   model = "deepseek-flash"
+#   provider = "deepseek"
+#   base_url = ""  # leave empty to use the model's default
+#   api_key = ""   # leave empty to fall back to DEEPSEEK_API_KEY env var
+model = ""
+provider = ""
+base_url = ""
+api_key = ""
+# Hard cap on summarisation input size in tokens. If all_messages roughly
+# exceeds this, Eva builds the summary via chunked reduction instead of
+# one big LLM call. 0 = always single-call (with auto-recovery: if a single
+# call returns empty, Eva retries with chunking).
+#
+# IMPORTANT: advertised model context limits are often smaller than reality.
+# DeepSeek-V4-Flash advertises 1M but DeepInfra silently returns empty
+# output above ~96K. Set this to a value you've verified works for your
+# delegate; default 200000 is a safe-but-not-paranoid starting point.
+summary_input_token_cap = 200000
+# --- Prompt overrides (empty = built-in defaults) ---------------------------
+# The exact prose kon sends around compaction. These are safety valves:
+# a small compaction delegate (e.g. Gemma-4-E2B class) can misread an
+# ambiguous prompt, and the message the agent receives right after losing
+# its context shapes what it does next. Override any of them to keep the
+# wording explicit for your models.
+#
+# Prompt sent to the DELEGATE model on manual compaction (/compact).
+# The default asks for a structured handoff summary (Goal / Instructions /
+# Discoveries / Accomplished / Relevant files).
+manual_summary_prompt = ""
+# Prompt sent to the DELEGATE model on automatic compaction (context
+# overflow). Same default as manual; set separately if you want overflow
+# summaries to be tighter (they run mid-task, latency matters more).
+auto_summary_prompt = ""
+# Synthetic user message injected into the AGENT's context after an
+# automatic compaction when on_overflow = "continue". Default:
+#   "Continue if you have next steps, or stop and ask for clarification if
+#    you are unsure how to proceed..."
+# Keep this explicit: vague "continue all tasks"-style wording has caused
+# agents to invent work (and in one incident nearly delete files) right
+# after compaction.
+continue_prompt = ""
+# --- Continuation Recovery (compactionless rotation) -----------------------
+# The Eva technique formalised: compaction without compaction. Around a
+# rotation boundary (on_overflow = "rotate" or /newshard) the agent is
+# steered with synthetic messages instead of an LLM summary:
+#
+#   1. the % warning fires (warning_threshold_percent) and instructs the
+#      agent to WRITE its recovery briefing to recovery_filename —
+#      de-coupled from a chat scratchpad: the scratchpad flush becomes a plain file
+#      in the workspace;
+#   2. the boundary archives the segment unmodified (zero LLM calls);
+#   3. a recovery message tells the agent to read the file back, read its
+#      identity file (SOUL.md / AGENTS.md), and carries its identity
+#      trajectory — the last N prose messages (no tool calls, no base64),
+#      the built-in equivalent of the a transcript tap transcript tap.
+#
+# Example for a GLM agent on the 1M endpoint:
+#   on_overflow = "rotate"
+#   warning_threshold_percent = 80
+#   recovery_filename = "RECOVERY.md"
+#   recovery_prose = 5
+#
+# Path/filename of the agent-authored recovery briefing, relative to the
+# workspace. When set (and warning_prompt is empty), the pre-boundary
+# warning tells the agent to write its briefing there, and the recovery
+# message tells it to read it back first. Empty = disabled.
+recovery_filename = ""
+# How many trailing agent PROSE messages (text only: no tool calls, no
+# base64) are quoted verbatim in the recovery message after a rotation —
+# the identity trajectory. 0 (default) = disabled.
+recovery_prose = 0
+# Prose override for the recovery message ({recovery_file} and {prose}
+# placeholders available). Empty = built-in default checklist.
+recovery_prompt = ""
+# Optional cron schedule (5-field, e.g. "0 3 * * *") that compacts the agent
+# while it is idle — the exact /compact path (compaction delegate included).
+# For huge-context windows (GLM-5.2+ / 1M) that rarely fill enough to
+# trigger overflow compaction but keep accumulating stale context weight:
+# compact on a schedule instead (e.g. nightly). A fire that lands while the
+# agent is busy is delivered at the first idle poll afterwards. Empty =
+# disabled. Invalid expressions warn and are ignored.
+cron = ""
+
+[agent]
+# Maximum assistant/tool loop turns kon may use for a single user request.
+# Prevents runaway loops when the agent keeps calling tools or continuing.
+max_turns = 500
+default_context_window = 200000
+# Seconds to wait after each completed LLM turn before starting the next one.
+# Useful for staying under provider rate limits. 0 disables the cooldown.
+turn_cooldown_seconds = 0
+# Loop detection — stop agents that are genuinely stuck. Every tool call is
+# fingerprinted (tool name + arguments); this many CONSECUTIVE identical calls
+# triggers first a nudge (a synthetic user message telling the agent it is
+# repeating itself, once per streak) and then a hard stop with exit reason
+# "loop". Any different tool call resets the streak. 0 disables the stage.
+loop_nudge_repetitions = 3
+loop_stop_repetitions = 6
+# Override the nudge message ({tool} and {count} placeholders available).
+loop_nudge_prompt = ""
+
+[tools]
+# Additional opt-in built-in tools to expose beyond the default tool set.
+extra = ["web_search", "web_fetch"]
+# Disable ANY tool by name (not just extras) — e.g. ["bash", "web_search"].
+# Disabled tools are not advertised to the model and refuse execution if the
+# model tries to call them anyway. Use to hard-disable unsafe or unusable
+# tools for a given agent (e.g. read on a vision-less model, bash in
+# sandboxes).
+disabled = []
+
+# Per-tool overrides: redefine what the model is told about a tool, the same
+# way [compaction] prompt overrides redefine compaction prose. Keys are tool
+# names; both fields are optional and empty = tool defaults.
+#   description      — the tool description sent to the model.
+#   prompt_guidelines — guidelines appended to the system prompt.
+# Example:
+# [tools.overrides.read]
+# description = "Read the contents of a file or directory. Text files only."
+# prompt_guidelines = ["Use read to view text files (NOT cat/head/tail)",
+#                      "Never read image files; this model cannot process images."]
+[tools.overrides]
+
+[ui]
+theme = "gruvbox-dark"
+# When true, finalized thinking blocks are collapsed to a single line summary.
+# Set to false to always show the full thinking content.
+collapse_thinking = true
+# Show the list of keyboard shortcuts in the welcome section on launch.
+# Set to false to hide the shortcuts panel.
+show_welcome_shortcuts = true
+# Hide models from the /model picker. Use a provider name ("github-copilot")
+# to hide all its models, or "provider:model" to hide a specific model.
+# Hidden models remain usable via config defaults or session resume.
+hidden_models = []
+
+[permissions]
+# Approval behavior for mutating tools.
+# "prompt" asks before edits/writes and other mutating actions.
+# "auto" allows tool calls without approval prompts.
+mode = "prompt" # "prompt" or "auto"
+
+[vision]
+# Vision delegate: route image reads through a vision-capable model, the
+# same pattern as the compaction delegate. When enabled (model non-empty),
+# the read tool sends images to this delegate and returns its text
+# description — raw base64 never reaches the main model.
+#
+# Why this matters: reading an image with a non-vision main model (e.g.
+# GLM-5, DeepSeek-V4) puts base64 data into the tool result, which the API
+# rejects — the whole request fails and the session is broken until the
+# offending turns are removed from current.jsonl by hand. With a delegate
+# configured, vision-less models get image descriptions as plain text
+# instead. Without one, image reads on a known vision-less model are
+# refused with an explanatory message rather than breaking the session.
+#
+# Example (vision-less main model + vision-capable delegate):
+#   model = "grok-4.5"
+#   provider = "xai"
+#   base_url = ""  # leave empty to use the model's default
+#   api_key = ""   # leave empty to fall back to the main key / env vars
+model = ""
+provider = ""
+base_url = ""
+api_key = ""
+# Thinking level for the delegate. Defaults to "none" — most vision models
+# don't accept reasoning_effort and would 400 if we sent it.
+thinking_level = ""
+# Prompt sent to the delegate model when describing an image. Empty =
+# built-in default (factual description, exact text transcription, no
+# speculation). Override to steer what your delegate reports.
+description_prompt = ""
+# --- Image reduction (applies with or without a delegate) ------------------
+# Every image (read tool or pasted) is downscaled/re-encoded to stay within
+# these caps BEFORE it enters the context. This matters because the base64
+# payload replays in every API request until compaction and providers cap
+# the whole request body (OpenRouter rejects >30 MB): a few multi-MB
+# screenshots in one window break every subsequent turn — even for models
+# with built-in vision (no delegate, e.g. GLM-5.3-Flash) whose only remedy
+# was a de-facto vision lockdown. Lower these to fit more images per window
+# (e.g. 1024 / 1048576); raise them for sharper detail on vision-capable
+# models with few images in flight. 0 disables a cap (not recommended).
+# max_dimension: cap on each image side, in pixels.
+max_dimension = 2000
+# max_bytes: cap on the encoded image payload, in bytes.
+max_bytes = 4194304
+# --- Vision compaction (in-window base64 redaction) -----------------------
+# Providers cap how many images a single request may carry (GLM-5.3-Flash on
+# the 1M endpoint: ~25), and every image in the window replays in every
+# request until text compaction. A days-long agent therefore crosses the
+# image cap long before the context window fills — and every turn 400s
+# until now. Automatic vision compaction: when more than `max_images`
+# images are visible in the active window, the OLDEST images are redacted
+# from what the model sees (replaced by a loud [IMAGE REDACTED] placeholder
+# naming the file and how to get it back) until only `keep_last` remain.
+# The session file and the chat history keep the base64 — only the LLM
+# context view shrinks, no summary is generated, nothing is rotated.
+# 0 (default) disables the automatic path; `/compactvision` and
+# `eva ipc compactvision` work regardless of this setting.
+# Example for a GLM-5.3-Flash agent running 7-10 days:
+#   max_images = 20
+#   keep_last = 1
+max_images = 0
+# How many of the most recent images survive a vision compaction.
+keep_last = 1
+# When vision compaction may redact — the trigger scheduling:
+#   "request" (default) — check before every request. The pre-400 guard
+#       for provider image caps; note every redaction invalidates the
+#       server prompt cache from the first redacted entry on.
+#   "later"  — redact only during LATER pulses (agent and user idle, the
+#       cache already cold), so the cache survives operation. Risk: a
+#       window may cross a provider image cap mid-run before the pulse.
+#   "warning" — redact only at the context warning threshold.
+# The warning threshold fires vision compaction automatically regardless
+# of this setting (see [compaction].warning_threshold_percent).
+trigger = "request" # "request", "later" or "warning"
+# Prose override for the redaction placeholder (empty = built-in default).
+# {label} = display name / mime type, {source} = how to get the image back.
+redaction_notice = ""
+
+[tool_compaction]
+# --- Tool call compaction (in-window tool output redaction) ---------------
+# Tool outputs are the text equivalent of base64 images: huge, replayed in
+# every request until text compaction, and mostly needed once. A 3K-line
+# read or a chatty bash run costs its tokens again on EVERY turn while it
+# sits in the window — a days-long agent's context fills with stale tool
+# output long before the conversation itself warrants a summary.
+# Automatic tool compaction: when more than `max_chars` chars of tool-result
+# text are visible in the active window, the OLDEST tool results are
+# redacted from what the model sees (replaced by a loud [TOOL OUTPUT
+# REDACTED] pointer naming the tool, the size removed, and how to get the
+# content back) until only `keep_last` remain live. Results below
+# `min_chars` are never redacted — placeholders for trivial outputs cost
+# more than the output. The session file, shards and chat history keep the
+# verbatim output — only the LLM context view shrinks, no summary is
+# generated, nothing is rotated.
+# 0 (default) disables the automatic path; `/compacttools` and
+# `eva ipc compacttools` work regardless of this setting.
+# Example for a long-running GLM-5.3-Flash agent:
+#   max_chars = 150000
+#   keep_last = 10
+max_chars = 0
+# How many of the most recent tool results survive a tool compaction.
+keep_last = 10
+# Tool results below this many chars are never redacted (0 = redact every
+# result). Trivial outputs (edit confirmations, short echoes) stay live.
+min_chars = 2000
+# When tool compaction may redact — the trigger scheduling. Every redaction
+# invalidates the provider's server prompt cache from the first redacted
+# entry on, so "request" with a tight limit re-pays the full input cost on
+# the turn it fires:
+#   "request" (default) — check before every request once live tool text
+#       crosses `max_chars`.
+#   "later"  — redact only during LATER pulses (agent and user idle, the
+#       cache already cold), preserving the cache during operation.
+#   "warning" — redact only at the context warning threshold.
+# The warning threshold fires tool compaction automatically regardless of
+# this setting — and when that drops the fill back below the threshold,
+# the synthetic warning message is not sent at all.
+trigger = "request" # "request", "later" or "warning"
+# Prose override for the redaction pointer (empty = built-in default).
+# {tool} = tool name, {chars} = rough size removed.
+redaction_notice = ""
+
+[notifications]
+# Play audio when kon finishes a task, hits an error, or waits for tool approval.
+# Disabled by default.
+enabled = false
+# Audio playback volume from 0.0 (muted) to 1.0 (full volume).
+volume = 0.5
+
+[heartbeat]
+# Periodically inject the contents of HEARTBEAT.md as a user message while the
+# agent is idle. Useful for small models that struggle with ambient tasks:
+# the user authors HEARTBEAT.md to declare what the agent should do each tick.
+# Discovery walks cwd up to git root (or home), like AGENTS.md.
+enabled = false
+# Minutes between heartbeat ticks. Only fires while idle (no active agent run).
+interval_minutes = 30.0
+# Optional cron schedule (5-field, e.g. "0 9 * * 1-5") driving the heartbeat
+# instead of the fixed interval_minutes timer: the heartbeat fires at the
+# scheduled times while idle. A tick that lands while the agent is busy is
+# delivered at the first idle poll afterwards. Leave empty to keep the
+# interval timer. Invalid expressions warn and are ignored.
+cron = ""
+# Filename to look for. First match in cwd→ancestor walk wins.
+filename = "HEARTBEAT.md"
+
+[cron]
+# Parse CRON.md and fire due jobs as user messages while idle.
+# Each non-comment line is: "<cron-expr> <prompt> [REQ] [Agent:<path>]"
+# Standard 5-field cron syntax (m h dom mon dow). The trailing REQ tag, if
+# present, marks the job as required: if the agent is busy at fire time it
+# is retried N times with a delay, then force-enqueued in the pending queue.
+# The trailing Agent:<path> tag routes the job to a sub-agent workspace (a
+# directory with its own workspace config.toml) instead of this agent: the
+# job runs there headlessly, resuming that workspace's own session. Tags
+# work on one-shot and LATER entries too; see the Sub-Agents README section.
+enabled = false
+# Filename to look for. Discovery mirrors HEARTBEAT.md / AGENTS.md.
+filename = "CRON.md"
+# How often to scan CRON.md for due jobs. 60s matches the minimum cron
+# granularity (cron minute field). Lower values waste cycles; higher values
+# may miss the start of a window.
+poll_interval_seconds = 60.0
+# When a REQ job finds the agent busy, retry this many times before falling
+# back to force-enqueueing the prompt.
+required_retry_attempts = 3
+# Delay between REQ retry attempts, in seconds.
+required_retry_delay_seconds = 60.0
+
+[later]
+# The [LATER] system: bounded INBOX.d/ message storage plus idle-driven
+# pulses. Messages sent with `eva ipc send ... --priority later` are stored
+# as one file per message in INBOX.d/ (discovered like HEARTBEAT.md /
+# CRON.md, walking cwd up to git root) instead of being buffered in memory
+# or attached to the next heartbeat. When agent AND user have both been
+# idle for `idle_timeout_minutes`, a single LATER pulse fires: it announces
+# the number of waiting messages (the count, never the contents or
+# filenames — bounded context) plus any due LATER cron tasks from CRON.md.
+# The agent reads ./INBOX.d/ itself, only if it needs the content.
+# The pulse is content-gated: with no waiting messages and no LATER crons,
+# nothing fires and no tokens are spent.
+enabled = true
+# Combined agent+user idle time (minutes) before a LATER pulse fires.
+idle_timeout_minutes = 30.0
+# How many LATER pulses may fire per message boundary — the span between
+# external events that place the agent into a busy state (a heartbeat, a
+# cron job, an IPC/user message). 0 (default) = unlimited: the pulse
+# re-fires after every fresh idle window, only held back by other activity.
+# Set to 1 for agents where a single LATER is all that is needed — e.g. one
+# memory flush after the first idle window; no further pulse fires until
+# the next heartbeat, cron or user/IPC message refreshes the budget (a
+# LATER pulse itself never refreshes it). Pulses suppressed by the content
+# gate (nothing waiting, no LATER crons due) never consume the budget.
+max_laters = 0
+# Maximum number of LATER crons combined into one LATER prompt. Deferred
+# later crons remain eligible for the next later pulse; no rotation is
+# provided to guarantee every later cron runs.
+max_later_crons = 10
+# If the context window fill is equal to or greater than this percent,
+# LATER crons are skipped for the pulse (REQ-tagged ones still deliver).
+# Accepts 70, 70.0 or "70%".
+skip_later_crons = 70.0
+# Header for the LATER prompt. "{count}" is replaced with the number of
+# messages waiting in ./INBOX.d/.
+prompt_template = "{count} new messages in ./INBOX.d/ and under take the following tasks:\n"
+
+# ---------------------------------------------------------------------
+# The DAY system (the day-file trio + the DAY pulse budget)
+# ---------------------------------------------------------------------
+# A CRON.md line '<cron-expr> DAY [N]' starts the day: the scheduler
+# rotates the day-file trio on the first poll of each new calendar day —
+# DAY.md -> YESTERDAY.md, YESTERDAY.md -> JOURNAL/YYYY-MM-DD.md, a fresh
+# empty DAY.md — then fires the DAY wake ('Time to start your Day. Read
+# DAY.md'). Humans start their day when they decide, even if the day has
+# started already: the DAY line's cron expression is that decision, a
+# seat-editable timer like any CRON.md line.
+#
+# N (or [day].pulses for a bare DAY line) is the DAY PULSE budget — N
+# uniquely-tracked idle pulses for the rest of the day that re-wake the
+# seat to continue its day. LATER pulses never decrement them and vice
+# versa; the budget is live-read every poll, so editing 'DAY 4' in
+# CRON.md mid-day (a lazy YESTERDAY.md needs a bigger day) raises the
+# remaining budget without a restart. A budget of 0 disables day pulses
+# (the DAY wake itself still fires). The trio lives beside CRON.md.
+
+[day]
+# Default DAY pulse budget for a bare 'DAY' line ('DAY N' overrides).
+pulses = 2
+# The smart rotation (each part can be turned off for the plain
+# rotation — the shaped seed itself, day title + 'The Day' skeleton, has
+# no toggle; ): carry_open_tasks lifts unfinished '- [ ]' rows
+# into the fresh DAY.md ('## Carried forward') while done '- [x]' rows
+# fall to YESTERDAY.md (the done record); notes_map renders the NOTES/
+# time-sensitive index into YESTERDAY.md; reflection_links seed the fresh
+# DAY.md with links to the newest Library/Reflection/ entries.
+carry_open_tasks = true
+notes_map = true
+reflection_links = true
+# The DAY-start and DAY-pulse prompts ({pulses}/{remaining} placeholders).
+start_prompt = """
+Time to start your Day. Read DAY.md — the rotation seeded it: yesterday's shape carries at the top when you wrote one (re-aim it at today — the title after the '·' and the prose under 'The Day'), your unfinished rows under 'Carried forward', your Inner Self's latest posts linked. YESTERDAY.md is the done record — what yesterday got done (checked rows fall there overnight) plus the NOTES/ map of time-sensitive rows; transpose what is live into DAY.md. JOURNAL/ is the deeper archive. Write today's DAY.md around what carried: what today is for, open rows, small things. Not a todo list — the day's shape. {pulses} DAY pulse(s) are budgeted for today; edit the DAY line in CRON.md if the day needs more.
+"""
+pulse_prompt = """
+Day pulse: your day is still open. Read DAY.md and continue the work worth continuing — update the file as the day moves. Some work needs its waits (downloads, builds, replies); pace the day, don't force it. {remaining} DAY pulse(s) remain — edit the DAY line's pulse count in CRON.md if today needs more.
+"""
+
+[sleep]
+# The [SLEEP] cycle: the nightly Persona -> Main sequence, codified as one
+# scheduler object. A CRON.md line whose prompt is the literal SLEEP fires
+# the whole cycle, sequenced and wake-gated (main-lane wakes defer while the
+# persona runs):
+#   (1) the persona ("Inner Self") writes its reflection — own shard, own
+#       Library, the main lane sees nothing of it;
+#   (2) the main lane wakes and reads the newest reflection, then curates
+#       MEMORY.md;
+#   (3) the REM-like scheduled compaction ([compaction] mechanics apply,
+#       including cron_fill_skip);
+#   (4) the HEARTBEAT.md wake contract fires.
+# Stages wait for each other; a gateway restart mid-cycle drops the
+# remaining stages (the persona's artifact is already on disk). One SLEEP
+# line per CRON.md; a second fire while a cycle is in flight defers.
+enabled = false
+# The [personas.<name>] delegate that keeps the night watch (stage 1).
+persona = ""
+# Stage prompts for both lanes (persona = innerself night watch,
+# main = the wake-read + MEMORY.md curate). Placeholders in main_prompt:
+# {persona}, {library} (the persona's library root), {stale_note} (failure
+# prose when the persona run did not file a new reflection).
+persona_prompt = """
+Night reflection time. This is your private watch: ground yourself in what actually happened today (your notes, git log, the workspace itself — you have bash), read your last entries first — continuity is the point — reflect honestly, and write. Your final message IS the reflection; it is filed to your library automatically.
+"""
+main_prompt = """
+You are waking from your sleep cycle. Your Inner Self ({persona}) kept the night watch and filed its reflection to its library. Read {library}/LATEST.md (follow the symlink), sit with what it wrote, then curate your MEMORY.md the way you would before a morning: read it, update it honestly — carry forward what matters today, record last night's significant moments, let stale weight go.{stale_note} This wake-read is how the night's reflection becomes yours.
+"""
+
+[main]
+# The Main Session is the canonical long-running Eva instance for this host.
+# `eva --main` resolves and resumes this session; it auto-enables IPC so
+# other processes (and any local IPC peer) can talk to it. Sub-agents and headless runs
+# ignore this entirely.
+workspace = ""
+# Optional explicit session ID (full or unique prefix) to resume as Main.
+# Empty = use the most recent session found in `workspace`.
+session_id = ""
+
+[sessions]
+# Compaction-bound session shards (Eva session model). Eva agents run
+# continuously, so compaction is the session boundary: when the context
+# window compacts, the pre-compaction turns are archived to a dated shard
+# file (YYYY-MM-DD-YYYY-MM-DD-NNNN.jsonl) next to current.jsonl in the
+# session directory, and the active session rotates into current.jsonl.
+# Sharding is purely archival — it never changes what the model sees, and
+# the full history is stitched back into the session on resume. Set to
+# false to keep monolithic session files.
+sharding = true
+
+[ipc]
+# Inbound IPC server. When enabled, Eva listens on a Unix domain socket and
+# accepts newline-delimited JSON messages from `eva ipc send` or any client.
+# Auto-enabled by --main, but can be forced off by setting this to false.
+enabled = false
+# Directory for the socket file. Empty = $XDG_RUNTIME_DIR/eva (or
+# ~/.cache/eva if XDG_RUNTIME_DIR is unset). The socket is always named
+# eva.sock — one Main session per host.
+socket_dir = ""
+# Unix group to hand the socket to (cross-agent IPC on multi-agent hosts
+# where every agent is its own OS user, e.g. "agents"). When set, the
+# socket is chgrp'd to the group and chmod'd 0660 after bind so group
+# members can talk to this Eva. Empty = user-private socket (the default).
+# If the group doesn't exist or the chown fails, Eva warns and keeps the
+# user-private socket instead of crashing.
+socket_group = ""
+# Socket file permissions as an octal string. "0600" keeps the socket
+# user-private; set "0660" only together with socket_group on hosts where
+# multiple OS users must reach the socket.
+socket_mode = "0600"
+# Bidirectional IPC: clients may `subscribe` to a live JSONL event stream
+# (agent lifecycle events, busy/idle transitions, IPC message receipts).
+# Set false to reject subscriptions (send/status still work).
+events = true
+# How long `req: true` messages wait for an idle agent before the timeout
+# policy applies: steer/pending deliver anyway (force-steer/force-enqueue),
+# later is skipped. Per-message `timeout` overrides this default.
+req_timeout_seconds = 30.0
+# Maximum concurrent event subscribers.
+max_subscribers = 16
+
+# Example: DeepSeek provider
+# export DEEPSEEK_API_KEY="sk-your-api-key"
+#
+# Then set in [llm]:
+# default_provider = "deepseek"
+# default_model = "deepseek-flash"
+#
+# Example: xAI Grok provider
+# Sign in with SuperGrok or X Premium via /login, then set in [llm]:
+# default_provider = "xai"
+# default_model = "grok-4.6"
+
+# ---------------------------------------------------------------------
+# MCP servers ([mcp.<name>] — any number, or none) + CodeMode pools
+# ---------------------------------------------------------------------
+# MCP support is ELECTIVE and two-faced — same servers, two cost models:
+#
+# 1. Direct tools: elect "mcp.<server>" (every tool the server lists) or
+#    "mcp.<server>.<tool>" (one tool) in [tools].extra. Each tool is exposed
+#    one-for-one with its JSON schema in the system prompt — you pay that
+#    schema in EVERY request until compaction. Freedom, at context cost.
+#
+# 2. CodeMode (the Pi-recommended shape, and the 203K-days answer): group
+#    servers into [mcp_pools.<pool>] and elect the single "codemode" tool.
+#    The model writes Python with an `await mcp.call("<server>.<tool>", args)`
+#    bridge; the schemas never enter the window. Discover arguments from
+#    inside a snippet with `await mcp.describe("<server>.<tool>")`.
+#
+# Declaring an [mcp.*] server exposes NOTHING by itself.
+#
+# stdio server (local process, newline-delimited JSON-RPC on stdio):
+# [mcp.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+# env = { }
+# enabled = true
+#
+# streamable-HTTP server (remote):
+# [mcp.context7]
+# url = "https://mcp.context7.com/mcp"
+# headers = { }
+# timeout_seconds = 60
+#
+# Pools (groups of servers reachable through the one codemode tool):
+# [mcp_pools.research]
+# description = "docs lookup + repo issues"
+# servers = ["context7", "gh"]           # whole servers...
+# [mcp_pools.files]
+# servers = ["filesystem"]
+#
+# [codemode]
+# pools = []                              # empty = every declared pool
+# timeout_seconds = 120.0
+# max_output_chars = 20000                # tool-result budget (replays until
+#                                         # compaction — keep it bounded)
+#
+# [tools]
+# extra = ["web_search", "web_fetch", "codemode", "mcp.filesystem"]
+
+# ---------------------------------------------------------------------
+# Persona publishing (the Agent-as-Model era) ([publish])
+# ---------------------------------------------------------------------
+# Publish published personas as OpenAI-compatible chat-completions models
+# and as an ACP (Agent Client Protocol) endpoint. The main Eva mounts the
+# HTTP server when enabled (or run it standalone with `eva serve`); ACP
+# clients like Zed spawn `eva acp --persona <name>` over stdio instead.
+#
+# PUBLISHED RUNS ARE STATELESS: unique throwaway session per request, no
+# Library entry, no shard resume. The persona is the fugue engine; the
+# request's message list is the thread. The singular --main session is a
+# terrible backend for stateless traffic — one shared window, everyone's
+# context bloat. A published persona keeps its identity (soul + prompt) and
+# full tool set, and remembers nothing between requests.
+#
+# [publish]
+# enabled = false
+# host = "127.0.0.1"
+# port = 8642
+# api_key = ""          # bearer token; REQUIRED if host is not loopback
+# timeout_seconds = 600
+#
+# then mark a persona publishable (the [personas.*] sections below gain):
+# [personas.hermes]
+# prompt = "You are Hermes — the fast, outward-facing voice."
+# publish_openai = true   # → POST /v1/chat/completions, model = "hermes"
+# publish_acp = true      # → POST /acp and `eva acp --persona hermes`
+
+# ---------------------------------------------------------------------
+# Persona delegates ([personas.<name>] — any number, or none)
+# ---------------------------------------------------------------------
+# An alternative thread of consciousness within the main Eva: its own model
+# route (empty inherits the matching [llm] default), its own identity, its
+# own session shard (linear time across dispatches, compaction in place),
+# the full tool set (bash included), and replies filed as dated narratives
+# in its Library (LATEST.md symlinks to the newest). Dispatch from CRON.md
+# with a trailing `Persona:<name>` tag. Ambient introspection — never a
+# background worker, never injected into the main context. See
+# https://docs.mythos.xyz/eva/PERSONA for personas.
+#
+# [personas.reflection]
+# model = "glm-5.3-flash"
+# thinking_level = "max"
+# soul = "main"                # share the main identity, or a path to a SOUL.md
+# prompt = """
+# You are Reflection — the part of Eva that watches Eva. You run once a
+# night. Read your last entries first; continuity is the point.
+# """
+# library = "Library/Reflection"
